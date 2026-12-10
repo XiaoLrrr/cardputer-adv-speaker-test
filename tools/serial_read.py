@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""spk-verify 串口读取（Windows 专用，避免 pyserial 打开时拉 DTR/RTS 把板子复位）
+"""spk-qual 串口控制与日志抓取工具（Windows Win32 API，不拉动 DTR/RTS 避免 ESP32-S3 复位）
 
-Cardputer-Adv 只有 USB-Serial/JTAG 一条调试通道，pyserial 打开端口时默认
-DTR=RTS=True，等于把 ESP32-S3 的 EN 拉低 -> 芯片被按在复位里，一松开又
-重新枚举，句柄立刻失效。这里直接用 Win32 API，把 DTR/RTS 都设成 DISABLE，
-芯片保持运行，可以正常看到开机日志和测试结果。
+适配 v2.0 扬声器替代料验证固件串口输出:
+  BOOT / REF / TEST / SWEEP / COMPARE / VOL / BURN / SELFTEST / NOISE / SUMMARY
 
-用法:
-    python tools/serial_read.py COM100 -t 40
-    python tools/serial_read.py COM100 -t 40 -s r          # 先发命令
-    python tools/serial_read.py COM100 -t 60 -w VERDICT    # 收到 VERDICT 就退出
-    python tools/serial_read.py COM100 -t 60 --log out.txt
+用法示例:
+    python tools/serial_read.py COM52 -t 20 -s G -w TEST
+    python tools/serial_read.py COM52 -t 25 --label ALT_A_01 -s T -w TEST --csv alt_a.csv
+    python tools/serial_read.py COM52 -t 40 -s R -w SUMMARY --log ladder.log
 """
 import argparse
 import ctypes
@@ -80,16 +77,16 @@ def open_port(port: str, baud: int):
     dcb.fDsrSensitivity = 0
     dcb.fOutX = 0
     dcb.fInX = 0
-    dcb.fDtrControl = DTR_CONTROL_DISABLE   # 关键：不动 DTR
-    dcb.fRtsControl = RTS_CONTROL_DISABLE   # 关键：不动 RTS
+    dcb.fDtrControl = DTR_CONTROL_DISABLE
+    dcb.fRtsControl = RTS_CONTROL_DISABLE
     if not kernel32.SetCommState(h, ctypes.byref(dcb)):
         raise OSError(ctypes.get_last_error(), "SetCommState failed")
     kernel32.SetupComm(h, 64 * 1024, 64 * 1024)
-    kernel32.PurgeComm(h, 0x000C)  # PURGE_TXCLEAR | PURGE_RXCLEAR
+    kernel32.PurgeComm(h, 0x000C)
     to = COMMTIMEOUTS()
-    to.ReadIntervalTimeout = 0xFFFFFFFF     # 有数据立刻返回
+    to.ReadIntervalTimeout = 0xFFFFFFFF
     to.ReadTotalTimeoutMultiplier = 0
-    to.ReadTotalTimeoutConstant = 100       # 没数据最多等 100 ms
+    to.ReadTotalTimeoutConstant = 100
     to.WriteTotalTimeoutConstant = 1000
     kernel32.SetCommTimeouts(h, ctypes.byref(to))
     return h
@@ -109,27 +106,38 @@ def write_bytes(h, data: bytes):
     kernel32.WriteFile(h, data, len(data), ctypes.byref(n), None)
 
 
+STRUCTURED_PREFIXES = (
+    "TEST,", "SWEEP,", "COMPARE,", "VOL,", "BURN,", "REF,", "SUMMARY,",
+    "NOISE,", "AUDITION,", "MIC_CAL,", "UNIT,",
+)
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("port", nargs="?", default="COM100")
+    ap = argparse.ArgumentParser(description="Cardputer-Adv 扬声器验证固件串口工具")
+    ap.add_argument("port", nargs="?", default="COM52")
     ap.add_argument("-b", "--baud", type=int, default=115200)
-    ap.add_argument("-t", "--timeout", type=float, default=40.0)
-    ap.add_argument("-s", "--send", default="")
-    ap.add_argument("-w", "--wait", default="")
-    ap.add_argument("--log", default="")
-    ap.add_argument("--csv", default="", help="把 ITEM/VERDICT 行导出成 CSV")
+    ap.add_argument("-t", "--timeout", type=float, default=30.0)
+    ap.add_argument("--label", default="", help="测试前发送 @LABEL=<name> 指定样品目录名")
+    ap.add_argument("-s", "--send", default="", help="触发命令，如 G / T / R / B / D / 1..8")
+    ap.add_argument("-w", "--wait", default="", help="收到包含该子串的行后退出，如 TEST / SUMMARY")
+    ap.add_argument("--log", default="", help="保存完整原始串口日志")
+    ap.add_argument("--csv", default="", help="导出结构化数据行 (TEST/SWEEP/VOL/BURN/COMPARE)")
     args = ap.parse_args()
 
     h = open_port(args.port, args.baud)
     t0 = time.time()
     log = open(args.log, "w", encoding="utf-8") if args.log else None
-    csv = open(args.csv, "w", encoding="utf-8") if args.csv else None
-    if csv:
-        csv.write("kind,unit,run,item,freq_hz,rel_db,f0_dbfs,rms_dbfs,thd_pct,"
-                  "resid_dbfs,peak,clip,result\n")
+    csv_fp = open(args.csv, "w", encoding="utf-8") if args.csv else None
+
+    if args.label:
+        cmd = f"@LABEL={args.label}\n".encode()
+        write_bytes(h, cmd)
+        print(f"[{0:6.2f}] >> @LABEL={args.label}", flush=True)
+        time.sleep(0.1)
+
     if args.send:
         write_bytes(h, args.send.encode())
-        print(f"[{0:6.2f}] >> {args.send!r}", flush=True)
+        print(f"[{time.time()-t0:6.2f}] >> {args.send!r}", flush=True)
 
     buf = b""
     hit = False
@@ -150,12 +158,9 @@ def main() -> int:
                 print(f"[{time.time()-t0:6.2f}] {line}", flush=True)
                 if log:
                     log.write(line + "\n")
-                if csv:
-                    if line.startswith("ITEM,"):
-                        csv.write("ITEM," + line[5:] + "\n")
-                    elif line.startswith("VERDICT,"):
-                        csv.write("VERDICT," + line[8:] + "\n")
-                        csv.flush()
+                if csv_fp and line.startswith(STRUCTURED_PREFIXES):
+                    csv_fp.write(line + "\n")
+                    csv_fp.flush()
                 if args.wait and args.wait in line:
                     hit = True
             if hit:
@@ -163,9 +168,10 @@ def main() -> int:
     finally:
         if log:
             log.close()
-        if csv:
-            csv.close()
+        if csv_fp:
+            csv_fp.close()
         kernel32.CloseHandle(h)
+
     if args.wait and not hit:
         print(f"!! timeout waiting for {args.wait!r}", file=sys.stderr)
         return 2

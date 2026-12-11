@@ -1,11 +1,14 @@
 /*
  * ============================================================================
- *  Cardputer-Adv 扬声器纯老化固件 (spk-burn)
+ *  Cardputer-Adv 扬声器测试播放固件 (spk-qc)
+ *  纯放音激励源 — 收音与声学判定由外部声级计 / 录音机 / 音频分析仪完成
  * ============================================================================
  *  按键与串口指令:
- *    B / G0短按   待机/结束页开始老化
- *    S / G0长按2s 老化中停止老化 (防短按误触打断)
- *    W            待机时切换老化激励信号 (PINK6dB / SWEEP / 1kHz)
+ *    T / G0短按    自动跑一轮 8 档阶梯 (-30 -> 0 dB, 默认每档 1s 1kHz + 0.25s 间隔)
+ *    1 ~ 8         手动定档持续播放 (-30 / -25 / -20 / -15 / -10 / -6 / -3 / 0 dB)
+ *    + / - (=/,)   定档模式下递增 / 递减档位
+ *    W             切换测试信号: 1kHz STD (-4.3dBFS) / 1kHz MAX (-0.8dBFS) / SWEEP
+ *    S / 空格 / G0 播放中平滑淡出停止
  * ============================================================================
  */
 
@@ -18,81 +21,94 @@
 
 enum AppState : uint8_t {
   APP_IDLE    = 0,
-  APP_BURNING = 1,
-  APP_DONE    = 2,
+  APP_LADDER  = 1,
+  APP_HOLD    = 2,
+  APP_DONE    = 3,
 };
 
-static bool           s_audio_ok   = false;
-static BurnSignalMode s_burn_mode  = (BurnSignalMode)BURN_MODE_DEFAULT;
-static AppState       s_state      = APP_IDLE;
-static uint64_t       s_burn_t0_ms = 0;
-static uint64_t       s_last_lcd   = 0;
-static uint64_t       s_last_log   = 0;
-static uint64_t       s_last_pwr   = 0;
-
-static constexpr uint64_t BURN_TOTAL_MS =
-    (BURN_HOURS > 0) ? ((uint64_t)BURN_HOURS * 3600ULL * 1000ULL) : 0ULL;
+static bool         s_audio_ok   = false;
+static QcSignalMode s_sig_mode   = (QcSignalMode)QC_SIG_DEFAULT;
+static AppState     s_state      = APP_IDLE;
+static int          s_step_idx   = 0;
+static bool         s_in_gap     = false;
+static uint64_t     s_phase_t0   = 0;
+static uint64_t     s_last_pwr   = 0;
+static uint32_t     s_gap_wait   = 0;
 
 static uint64_t now_ms()
 {
   return (uint64_t)(esp_timer_get_time() / 1000ULL);
 }
 
-static void start_burn_signal(BurnSignalMode mode)
+static void play_current_signal()
 {
-  if (mode == BURN_SIG_PINK) {
-    audio_play_buffer(audio_pink_buf(), PINK_SAMPLES);
-  } else if (mode == BURN_SIG_SWEEP) {
-    audio_play_sweep(300.0f, 4000.0f, 4.0f, (int16_t)BURN_SINE_AMP);
+  if (s_sig_mode == QC_SIG_SWEEP) {
+    audio_play_sweep(300.0f, 4000.0f, 4.0f, (int16_t)QC_AMP_STD);
   } else {
-    audio_play_tone(1000.0f, (int16_t)BURN_SINE_AMP);
+    audio_play_tone((float)QC_TONE_HZ, ui_sig_amp(s_sig_mode));
   }
 }
 
-static void cycle_burn_mode()
+static void cycle_sig_mode()
 {
-  s_burn_mode = (BurnSignalMode)(((uint8_t)s_burn_mode + 1u) % 3u);
-  Serial.printf("MODE,%s\n", ui_burn_mode_name(s_burn_mode));
+  s_sig_mode = (QcSignalMode)(((uint8_t)s_sig_mode + 1u) % 3u);
+  Serial.printf("SIG,%s,amp=%d\n", ui_sig_short(s_sig_mode), (int)ui_sig_amp(s_sig_mode));
 }
 
 static void enter_idle()
 {
-  audio_play_silence();
+  audio_stop_and_wait();
   s_state    = APP_IDLE;
   s_last_pwr = now_ms();
-  ui_home(s_audio_ok, s_burn_mode);
+  ui_home(s_audio_ok, s_sig_mode);
 }
 
-static void start_burn()
+static void start_ladder_step(int idx)
+{
+  s_step_idx = idx;
+  s_in_gap   = false;
+  const int8_t  db  = VOL_DB[idx];
+  const uint8_t reg = audio_set_volume_db(db);
+
+  play_current_signal();
+  s_phase_t0 = now_ms();
+
+  Serial.printf("STEP,PLAY,idx=%d/%d,vol_db=%d,reg=0x%02X,sig=%s,amp=%d,t_ms=%llu\n",
+                idx + 1, N_VOL, (int)db, (unsigned)reg,
+                ui_sig_short(s_sig_mode), (int)ui_sig_amp(s_sig_mode),
+                (unsigned long long)s_phase_t0);
+  ui_step_screen(true, idx, true, s_sig_mode, reg);
+}
+
+static void start_ladder()
 {
   if (!s_audio_ok) return;
-  audio_set_volume_db(0.0f);
-  start_burn_signal(s_burn_mode);
-
-  const uint64_t t = now_ms();
-  s_burn_t0_ms = t;
-  s_last_lcd   = t;
-  s_last_log   = t;
-  s_state      = APP_BURNING;
-
-  Serial.printf("BURN,START,mode=%s,hours=%d,vbat=%ld,bat_pct=%ld\n",
-                ui_burn_mode_name(s_burn_mode), (int)BURN_HOURS,
-                (long)M5.Power.getBatteryVoltage(), (long)M5.Power.getBatteryLevel());
-  ui_burn_screen(s_burn_mode, 0, BURN_TOTAL_MS, true);
+  audio_stop_and_wait();
+  s_state = APP_LADDER;
+  Serial.printf("LADDER,START,sig=%s,amp=%d,play_ms=%d,gap_ms=%d\n",
+                ui_sig_short(s_sig_mode), (int)ui_sig_amp(s_sig_mode),
+                (int)STEP_PLAY_MS, (int)STEP_GAP_MS);
+  start_ladder_step(0);
 }
 
-static void stop_burn(bool completed, const char* reason)
+static void start_hold(int idx)
 {
-  audio_play_silence();
-  const uint64_t elapsed = now_ms() - s_burn_t0_ms;
-  s_state = APP_DONE;
+  if (!s_audio_ok) return;
+  if (idx < 0) idx = 0;
+  if (idx >= N_VOL) idx = N_VOL - 1;
 
-  Serial.printf("BURN,%s,reason=%s,mode=%s,elapsed_s=%llu,vbat=%ld,bat_pct=%ld\n",
-                completed ? "DONE" : "STOP", reason,
-                ui_burn_mode_name(s_burn_mode),
-                (unsigned long long)(elapsed / 1000ULL),
-                (long)M5.Power.getBatteryVoltage(), (long)M5.Power.getBatteryLevel());
-  ui_burn_done(s_burn_mode, elapsed, completed);
+  audio_stop_and_wait(); // 彻底静音后再改 DAC 音量, 零换档爆音
+  s_state    = APP_HOLD;
+  s_step_idx = idx;
+  const int8_t  db  = VOL_DB[idx];
+  const uint8_t reg = audio_set_volume_db(db);
+  play_current_signal();
+
+  Serial.printf("HOLD,idx=%d/%d,vol_db=%d,reg=0x%02X,sig=%s,amp=%d,t_ms=%llu\n",
+                idx + 1, N_VOL, (int)db, (unsigned)reg,
+                ui_sig_short(s_sig_mode), (int)ui_sig_amp(s_sig_mode),
+                (unsigned long long)now_ms());
+  ui_step_screen(false, idx, true, s_sig_mode, reg);
 }
 
 void setup()
@@ -108,28 +124,26 @@ void setup()
   ui_init();
   s_audio_ok = audio_begin();
   if (s_audio_ok) {
-    audio_play_silence();
+    audio_stop_and_wait();
   }
 
-  randomSeed((uint32_t)ESP.getEfuseMac());
-  const float pink_rms = audio_gen_bandlimited_pink(audio_pink_buf(), PINK_SAMPLES,
-                                                    (int16_t)BURN_PINK_PEAK);
-
-  Serial.printf("BOOT,spk-burn,fw=%s,audio=%d,kbd=%d,mode=%s,hours=%d,pink_rms=%.1f,heap=%u\n",
+  Serial.printf("BOOT,spk-qc,fw=%s,audio=%d,kbd=%d,sig=%s,amp=%d,steps=%d,play_ms=%d,gap_ms=%d,ramp_ms=%d,heap=%u\n",
                 FW_VERSION, (int)s_audio_ok, (int)ui_kbd_ok(),
-                ui_burn_mode_name(s_burn_mode), (int)BURN_HOURS,
-                pink_rms, ESP.getFreeHeap());
-  Serial.println("KEYS: B=start  S=stop  W=mode | G0: short=start, long(2s)=stop");
+                ui_sig_short(s_sig_mode), (int)ui_sig_amp(s_sig_mode),
+                N_VOL, (int)STEP_PLAY_MS, (int)STEP_GAP_MS, (int)RAMP_MS,
+                ESP.getFreeHeap());
+  Serial.println("KEYS: T/G0=auto_8step  1-8=hold_step  +/-=step  W=signal  S/Space=stop");
 
   enter_idle();
 }
 
 void loop()
 {
-  const int  be  = ui_btn_poll();
-  char       cmd = ui_kbd_poll();
+  const int be  = ui_btn_poll();
+  char      cmd = ui_kbd_poll();
   if (cmd) {
-    Serial.printf("KEY,%c\n", cmd);
+    if (cmd == ' ') Serial.println("KEY,SPACE");
+    else            Serial.printf("KEY,%c\n", cmd);
   } else {
     cmd = ui_serial_poll();
   }
@@ -137,48 +151,81 @@ void loop()
   const uint64_t t = now_ms();
 
   if (s_state == APP_IDLE) {
-    if (cmd == 'b' || cmd == 'B' || be == 1) {
-      start_burn();
+    if (cmd == 't' || cmd == 'T' || be == 1) {
+      start_ladder();
+    } else if (cmd >= '1' && cmd <= '8') {
+      start_hold(cmd - '1');
     } else if (cmd == 'w' || cmd == 'W') {
-      cycle_burn_mode();
-      ui_home(s_audio_ok, s_burn_mode);
+      cycle_sig_mode();
+      ui_home(s_audio_ok, s_sig_mode);
       s_last_pwr = t;
     } else if (t - s_last_pwr >= 5000ULL) {
       s_last_pwr = t;
       ui_home_refresh_power();
     }
-  } else if (s_state == APP_BURNING) {
-    const uint64_t elapsed = t - s_burn_t0_ms;
+  } else if (s_state == APP_LADDER) {
+    if (cmd == 's' || cmd == 'S' || cmd == ' ' || be == 1 || be == 2) {
+      Serial.printf("LADDER,STOP,idx=%d/%d,t_ms=%llu\n",
+                    s_step_idx + 1, N_VOL, (unsigned long long)t);
+      enter_idle();
+    } else if (!s_in_gap) {
+      if (t - s_phase_t0 >= (uint64_t)STEP_PLAY_MS) {
+        const uint64_t stop_begin = now_ms();
+        audio_stop_and_wait();
+        const uint64_t stop_cost = now_ms() - stop_begin;
 
-    if (BURN_TOTAL_MS > 0 && elapsed >= BURN_TOTAL_MS) {
-      stop_burn(true, "timeout");
-    } else if (cmd == 's' || cmd == 'S') {
-      stop_burn(false, "key");
-    } else if (be == 2) {
-      stop_burn(false, "G0_long");
-    } else {
-      if (t - s_last_lcd >= 1000ULL) {
-        s_last_lcd = t;
-        ui_burn_screen(s_burn_mode, elapsed, BURN_TOTAL_MS, false);
+        Serial.printf("STEP,GAP,idx=%d/%d,vol_db=%d,t_ms=%llu\n",
+                      s_step_idx + 1, N_VOL, (int)VOL_DB[s_step_idx],
+                      (unsigned long long)now_ms());
+
+        if (s_step_idx + 1 >= N_VOL) {
+          s_state = APP_DONE;
+          Serial.printf("LADDER,DONE,sig=%s,steps=%d,t_ms=%llu\n",
+                        ui_sig_short(s_sig_mode), N_VOL, (unsigned long long)now_ms());
+          ui_ladder_done(s_sig_mode);
+        } else {
+          s_in_gap   = true;
+          s_phase_t0 = now_ms();
+          s_gap_wait = ((uint64_t)STEP_GAP_MS > stop_cost)
+                         ? (uint32_t)((uint64_t)STEP_GAP_MS - stop_cost)
+                         : 0U;
+          ui_step_screen(true, s_step_idx, false, s_sig_mode,
+                         audio_vol_db_to_reg(VOL_DB[s_step_idx]));
+        }
       }
-      if (BURN_SERIAL_LOG_S > 0 && (t - s_last_log >= (uint64_t)BURN_SERIAL_LOG_S * 1000ULL)) {
-        s_last_log = t;
-        Serial.printf("BURN,TICK,elapsed_s=%llu,mode=%s,vbat=%ld,bat_pct=%ld\n",
-                      (unsigned long long)(elapsed / 1000ULL),
-                      ui_burn_mode_name(s_burn_mode),
-                      (long)M5.Power.getBatteryVoltage(), (long)M5.Power.getBatteryLevel());
+    } else { // s_in_gap
+      if (t - s_phase_t0 >= (uint64_t)s_gap_wait) {
+        start_ladder_step(s_step_idx + 1);
       }
     }
-  } else { // APP_DONE
-    if (cmd == 'b' || cmd == 'B' || be == 1) {
-      start_burn();
+  } else if (s_state == APP_HOLD) {
+    if (cmd == 's' || cmd == 'S' || cmd == ' ' || be == 1 || be == 2) {
+      Serial.printf("HOLD,STOP,t_ms=%llu\n", (unsigned long long)t);
+      enter_idle();
+    } else if (cmd == 't' || cmd == 'T') {
+      start_ladder();
+    } else if (cmd >= '1' && cmd <= '8') {
+      start_hold(cmd - '1');
+    } else if (cmd == '+' || cmd == '=' || cmd == '.') {
+      if (s_step_idx + 1 < N_VOL) start_hold(s_step_idx + 1);
+    } else if (cmd == '-' || cmd == ',') {
+      if (s_step_idx > 0) start_hold(s_step_idx - 1);
     } else if (cmd == 'w' || cmd == 'W') {
-      cycle_burn_mode();
+      cycle_sig_mode();
+      start_hold(s_step_idx);
+    }
+  } else { // APP_DONE
+    if (cmd == 't' || cmd == 'T' || be == 1) {
+      start_ladder();
+    } else if (cmd >= '1' && cmd <= '8') {
+      start_hold(cmd - '1');
+    } else if (cmd == 'w' || cmd == 'W') {
+      cycle_sig_mode();
       enter_idle();
     } else if (cmd != 0 || be == 2) {
       enter_idle();
     }
   }
 
-  delay(20);
+  delay(15);
 }

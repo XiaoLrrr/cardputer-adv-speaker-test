@@ -128,23 +128,43 @@ char ui_serial_poll()
   return 0;
 }
 
-const char* ui_burn_mode_name(BurnSignalMode m)
+const char* ui_sig_name(QcSignalMode m)
 {
   switch (m) {
-    case BURN_SIG_PINK:  return "PINK6dB";
-    case BURN_SIG_SWEEP: return "SWEEP";
-    case BURN_SIG_1KHZ:  return "1kHz";
-    default:             return "PINK6dB";
+    case QC_SIG_1KHZ_STD: return "1kHz STD";
+    case QC_SIG_1KHZ_MAX: return "1kHz MAX";
+    case QC_SIG_SWEEP:    return "SWEEP";
+    default:              return "1kHz STD";
   }
 }
 
-const char* ui_burn_mode_desc(BurnSignalMode m)
+const char* ui_sig_short(QcSignalMode m)
 {
   switch (m) {
-    case BURN_SIG_PINK:  return "300Hz-6kHz 6dB CF (~0.26W)";
-    case BURN_SIG_SWEEP: return "300Hz-4kHz sweep  (~0.45W)";
-    case BURN_SIG_1KHZ:  return "1kHz sine wave    (~0.45W)";
-    default:             return "300Hz-6kHz 6dB CF (~0.26W)";
+    case QC_SIG_1KHZ_STD: return "1kHz_STD";
+    case QC_SIG_1KHZ_MAX: return "1kHz_MAX";
+    case QC_SIG_SWEEP:    return "SWEEP";
+    default:              return "1kHz_STD";
+  }
+}
+
+const char* ui_sig_desc(QcSignalMode m)
+{
+  switch (m) {
+    case QC_SIG_1KHZ_STD: return "1kHz amp=20000 (-4.3dBFS ~0.22W)";
+    case QC_SIG_1KHZ_MAX: return "1kHz amp=30000 (-0.8dBFS ~0.49W)";
+    case QC_SIG_SWEEP:    return "300Hz-4kHz sweep (amp=20000)";
+    default:              return "1kHz amp=20000 (-4.3dBFS ~0.22W)";
+  }
+}
+
+int16_t ui_sig_amp(QcSignalMode m)
+{
+  switch (m) {
+    case QC_SIG_1KHZ_MAX: return (int16_t)QC_AMP_MAX;
+    case QC_SIG_1KHZ_STD:
+    case QC_SIG_SWEEP:
+    default:              return (int16_t)QC_AMP_STD;
   }
 }
 
@@ -185,132 +205,130 @@ static void draw_power_line(int y)
   M5.Display.setTextSize(1);
   M5.Display.setTextColor(mv < 3500 ? TFT_RED : TFT_GREEN, TFT_BLACK);
   M5.Display.setCursor(4, y);
-  M5.Display.printf("BAT: %ld mV (%ld%%)   USB >= 1A", (long)mv, (long)pct);
+  M5.Display.printf("BAT: %ld mV (%ld%%)  Ramp:%dms", (long)mv, (long)pct, (int)RAMP_MS);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
 }
 
-void ui_home(bool audio_ok, BurnSignalMode burn_mode)
+void ui_home(bool audio_ok, QcSignalMode sig)
 {
-  draw_head("SPK BURN-IN", FW_VERSION);
+  draw_head("SPK QC PLAY", FW_VERSION);
 
   M5.Display.setTextSize(1);
   M5.Display.setCursor(4, 26);
-  M5.Display.printf("AUD:%s  KBD:%s  TARGET:",
+  M5.Display.printf("AUD:%s  KBD:%s  8-STEP PLAYBACK",
                     audio_ok ? "OK" : "NG", s_kbd_ok ? "OK" : "NG");
-  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
-  if (BURN_HOURS > 0) M5.Display.printf(" %dh", (int)BURN_HOURS);
-  else                M5.Display.print(" INF");
 
   M5.Display.setTextSize(2);
   M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
-  M5.Display.setCursor(4, 42);
-  M5.Display.printf("MODE: %s", ui_burn_mode_name(burn_mode));
+  M5.Display.setCursor(4, 41);
+  M5.Display.printf("SIG: %s", ui_sig_name(sig));
 
   M5.Display.setTextSize(1);
   M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  M5.Display.setCursor(4, 64);
-  M5.Display.print(ui_burn_mode_desc(burn_mode));
+  M5.Display.setCursor(4, 62);
+  M5.Display.print(ui_sig_desc(sig));
 
-  draw_power_line(80);
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  M5.Display.setCursor(4, 75);
+  M5.Display.print("Steps: -30 -25 -20 -15 -10 -6 -3 0dB");
 
-  M5.Display.setCursor(4, 96);
+  draw_power_line(88);
+
+  M5.Display.setCursor(4, 101);
   if (!audio_ok) {
     M5.Display.setTextColor(TFT_RED, TFT_BLACK);
     M5.Display.print("ERROR: I2S / ES8311 INIT FAIL");
   } else {
     M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
-    M5.Display.print("Unplug 3.5mm headphone before start");
+    M5.Display.print("Ext MIC/SPL mode | Unplug 3.5mm HP");
   }
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
 
-  draw_hints("B / G0(short) = Start burn-in", "W = Switch signal (PINK/SWEEP/1kHz)");
+  draw_hints("T / G0 = Auto 8-Step (~10s)", "1-8 = Hold Step   W = Signal");
 }
 
 void ui_home_refresh_power()
 {
-  draw_power_line(80);
+  draw_power_line(88);
 }
 
-void ui_burn_screen(BurnSignalMode burn_mode, uint64_t elapsed_ms, uint64_t total_ms, bool redraw_frame)
+static void draw_step_blocks(int y, int active_idx, bool is_auto, bool playing)
 {
-  if (redraw_frame) {
-    draw_head("BURNING", ui_burn_mode_name(burn_mode));
-    draw_hints("S or G0(hold 2s) = Stop burn-in", "Keep USB power >= 1A connected");
+  const int gap = 3;
+  const int bw  = (232 - gap * (N_VOL - 1)) / N_VOL;
+  for (int i = 0; i < N_VOL; i++) {
+    const int x = 4 + i * (bw + gap);
+    uint16_t col = TFT_DARKGREY;
+    if (i == active_idx) {
+      col = playing ? TFT_GREEN : TFT_YELLOW;
+    } else if (is_auto && i < active_idx) {
+      col = 0x03E0; // 深绿: 已完成档位
+    }
+    M5.Display.fillRect(x, y, bw, 10, col);
   }
+}
 
-  const uint64_t s = elapsed_ms / 1000ULL;
-  const unsigned long hh = (unsigned long)(s / 3600ULL);
-  const unsigned long mm = (unsigned long)((s / 60ULL) % 60ULL);
-  const unsigned long ss = (unsigned long)(s % 60ULL);
+void ui_step_screen(bool is_auto, int step_idx, bool playing, QcSignalMode sig, uint8_t dac_reg)
+{
+  char tag[16];
+  snprintf(tag, sizeof(tag), "STEP %d/%d", step_idx + 1, N_VOL);
+  draw_head(is_auto ? "AUTO 8-STEP" : "HOLD STEP", tag);
 
-  M5.Display.fillRect(0, 24, 240, 88, TFT_BLACK);
+  // 大号当前分贝档位, 方便看外接声级计同时扫一眼屏幕
+  M5.Display.setTextSize(4);
+  M5.Display.setTextColor(playing ? TFT_GREEN : TFT_YELLOW, TFT_BLACK);
+  M5.Display.setCursor(6, 28);
+  M5.Display.printf("%+3d dB", (int)VOL_DB[step_idx]);
 
-  M5.Display.setTextSize(2);
+  // 右上状态标识
+  M5.Display.setTextSize(1);
+  M5.Display.setTextColor(playing ? TFT_GREEN : TFT_YELLOW, TFT_BLACK);
+  M5.Display.setCursor(184, 34);
+  M5.Display.print(playing ? (is_auto ? "PLAY" : "HOLD") : "GAP");
+
+  // 8 格档位指示条
+  draw_step_blocks(68, step_idx, is_auto, playing);
+
+  // 寄存器与信号信息 (用于核对多台机驱动完全一致)
+  M5.Display.setTextSize(1);
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  M5.Display.setCursor(4, 84);
+  M5.Display.printf("SIG:%s  DAC:0x%02X  amp:%d",
+                    ui_sig_name(sig), (unsigned)dac_reg, (int)ui_sig_amp(sig));
+
+  M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  M5.Display.setCursor(4, 98);
+  M5.Display.print(ui_sig_desc(sig));
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+
+  if (is_auto) {
+    draw_hints("S / Space / G0 = Stop", "Auto stepping -30dB -> 0dB");
+  } else {
+    draw_hints("1-8 / +/- = Step   W = Signal", "S / Space / G0 = Stop   T = Auto");
+  }
+}
+
+void ui_ladder_done(QcSignalMode sig)
+{
+  draw_head("8-STEP DONE", ui_sig_name(sig));
+
+  M5.Display.setTextSize(3);
   M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
-  M5.Display.setCursor(4, 28);
-  if (total_ms > 0) {
-    M5.Display.printf("%02lu:%02lu:%02lu/%02dh", hh, mm, ss, (int)BURN_HOURS);
-  } else {
-    M5.Display.printf("%02lu:%02lu:%02lu/INF", hh, mm, ss);
-  }
+  M5.Display.setCursor(6, 28);
+  M5.Display.print("8/8 DONE");
 
-  // 进度条
-  M5.Display.drawRect(4, 54, 232, 12, TFT_DARKGREY);
-  int bar_w = 0;
-  int pct_done = 0;
-  if (total_ms > 0) {
-    bar_w = (int)((elapsed_ms * 228ULL) / total_ms);
-    if (bar_w > 228) bar_w = 228;
-    pct_done = (int)((elapsed_ms * 100ULL) / total_ms);
-    if (pct_done > 100) pct_done = 100;
-  } else {
-    // 无限模式: 流动指示条
-    bar_w = (int)(((s % 60ULL) + 1ULL) * 228ULL / 60ULL);
-  }
-  M5.Display.fillRect(6, 56, bar_w, 8, TFT_GREEN);
+  draw_step_blocks(64, N_VOL, true, true);
 
   M5.Display.setTextSize(1);
   M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
-  M5.Display.setCursor(4, 72);
-  if (total_ms > 0) {
-    M5.Display.printf("Progress: %d%%   %s", pct_done, ui_burn_mode_name(burn_mode));
-  } else {
-    M5.Display.printf("Continuous   %s", ui_burn_mode_name(burn_mode));
-  }
+  M5.Display.setCursor(4, 82);
+  M5.Display.print(ui_sig_desc(sig));
 
   M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  M5.Display.setCursor(4, 85);
-  M5.Display.print(ui_burn_mode_desc(burn_mode));
-
-  draw_power_line(98);
-}
-
-void ui_burn_done(BurnSignalMode burn_mode, uint64_t elapsed_ms, bool completed)
-{
-  const uint64_t s = elapsed_ms / 1000ULL;
-  const unsigned long hh = (unsigned long)(s / 3600ULL);
-  const unsigned long mm = (unsigned long)((s / 60ULL) % 60ULL);
-  const unsigned long ss = (unsigned long)(s % 60ULL);
-
-  draw_head(completed ? "BURN DONE" : "BURN STOP", ui_burn_mode_name(burn_mode));
-
-  M5.Display.setTextSize(3);
-  M5.Display.setTextColor(completed ? TFT_GREEN : TFT_YELLOW, TFT_BLACK);
-  M5.Display.setCursor(4, 28);
-  M5.Display.print(completed ? "COMPLETE" : "STOPPED");
-
-  M5.Display.setTextSize(2);
-  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-  M5.Display.setCursor(4, 60);
-  M5.Display.printf("%02lu:%02lu:%02lu", hh, mm, ss);
-
-  draw_power_line(86);
-
-  M5.Display.setTextSize(1);
-  M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  M5.Display.setCursor(4, 100);
-  M5.Display.print(ui_burn_mode_desc(burn_mode));
+  M5.Display.setCursor(4, 96);
+  M5.Display.printf("Play:%dms  Gap:%dms  Ramp:%dms",
+                    (int)STEP_PLAY_MS, (int)STEP_GAP_MS, (int)RAMP_MS);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
 
-  draw_hints("B / G0(short) = Restart burn-in", "W = Mode   Any key = Home");
+  draw_hints("T / G0 = Repeat 8-Step   1-8 = Hold", "W = Signal   Any key = Home");
 }

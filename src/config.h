@@ -7,16 +7,13 @@
 #endif
 
 // ============================================================================
-//  Cardputer-Adv 扬声器纯老化固件 — 硬件与激励参数配置
-//
-//  电气链路依据官方原理图 (Sch_M5CardputerAdv_v1.0.pdf) 与器件手册核算:
-//    - +3.3V 电源: SY8089 (~3.32V), 24h 老化请接入 >= 1A USB 电源
-//    - Codec     : ES8311 (I2C 0x18), OUTP 经 C30(22uF) 驱动功放
-//    - 功放      : NS4150B, 闭环增益 Av = 2.4 (+7.6 dB), 3.3V/8Ω 下 THD=1% ≈ 0.58W
-//    - 耳机检测  : 插 3.5 mm 耳机时 HP_DET 硬件关断功放, 老化前请拔掉耳机
+//  Cardputer-Adv 扬声器测试播放固件 (spk-qc)
+//  用途: 纯放音激励源 (收音/判据由外部声级计、录音设备或音频分析仪完成)
+//  目标: 1) 检测爆音 / 削波 (内置 10 ms 平滑淡入淡出, 杜绝固件换档咔嗒误报)
+//        2) 验证相同档位下分贝一致 (固定 8 档精确 ES8311 DAC 寄存器与恒定幅度)
 // ============================================================================
 
-static constexpr const char* FW_VERSION = "1.0.0-burn";
+static constexpr const char* FW_VERSION = "1.0.0-qc";
 
 // ---- 采样率与硬件引脚 (Sch_M5CardputerAdv_v1.0) ----
 static constexpr uint32_t SR = 48000;
@@ -29,32 +26,39 @@ static constexpr int     PIN_I2S_DOUT = 42;
 static constexpr uint8_t TCA_ADDR     = 0x34;
 static constexpr int     PIN_BTN      = 0;     // 侧边 G0 按键
 
-// ---- ES8311 DAC 音量 ----
-static constexpr uint8_t DAC_VOL_0DB  = 0xBF;  // 0 dB
+// ---- ES8311 DAC 音量基准 ----
+static constexpr uint8_t DAC_VOL_0DB  = 0xBF;  // 0.0 dB (0.5 dB/步)
 
-// ---- 无缝循环粉噪缓冲长度 (32768 * 2 = 65.5 KB) ----
-static constexpr uint32_t PINK_SAMPLES = 32768; // ~0.683 s @ 48 kHz
+// ---- 8 档音量阶梯 (-30 dB ~ 0 dB, 全部为 0.5 dB 整数倍, 跨机寄存器完全一致) ----
+static const int8_t VOL_DB[] = { -30, -25, -20, -15, -10, -6, -3, 0 };
+static constexpr int N_VOL = (int)(sizeof(VOL_DB) / sizeof(VOL_DB[0]));
 
-// ---- 老化激励信号模式 ----
-enum BurnSignalMode : uint8_t {
-  BURN_SIG_PINK  = 0,  // 300Hz-6kHz 带限 6 dB CF 粉噪 (~0.26 W avg / 0.55 W pk)
-  BURN_SIG_SWEEP = 1,  // 300Hz-4kHz 循环对数扫频 (~0.45 W)
-  BURN_SIG_1KHZ  = 2,  // 1 kHz 连续正弦 (~0.45 W)
+// ---- 播放激励信号模式 ----
+enum QcSignalMode : uint8_t {
+  QC_SIG_1KHZ_STD = 0, // 1 kHz 标准电平 (amp=20000, -4.3 dBFS -> ~0.215W @ 0dB, 线性区测同档分贝一致)
+  QC_SIG_1KHZ_MAX = 1, // 1 kHz 高电平   (amp=30000, -0.8 dBFS -> ~0.49W  @ 0dB, 考核大音量削波/破音)
+  QC_SIG_SWEEP    = 2, // 300 Hz~4 kHz 循环对数扫频 (amp=20000, 扫出谐振异响/擦音)
 };
 
-// ---- 老化参数 (均可通过 platformio.ini 的 build_flags 覆写) ----
-#ifndef BURN_MODE_DEFAULT
-#define BURN_MODE_DEFAULT 0          // 0=PINK6dB, 1=SWEEP, 2=1kHz
+// ---- 可覆写测试参数 (可在 platformio.ini build_flags 调整) ----
+#ifndef QC_SIG_DEFAULT
+#define QC_SIG_DEFAULT 0             // 默认 0 = 1kHz 标准电平
 #endif
-#ifndef BURN_SINE_AMP
-#define BURN_SINE_AMP 29000          // 正弦/扫频幅度 (-1.06 dBFS -> ~1.90 Vrms -> ~0.45 W @ 8Ω)
+#ifndef QC_TONE_HZ
+#define QC_TONE_HZ 1000.0f           // 默认单频测试频率 (Hz)
 #endif
-#ifndef BURN_PINK_PEAK
-#define BURN_PINK_PEAK 31000         // 6 dB CF 粉噪峰值 -> RMS ~15500 (~0.26 W avg / 0.55 W pk)
+#ifndef QC_AMP_STD
+#define QC_AMP_STD 20000             // 标准电平 (-4.3 dBFS -> ~1.31 Vrms -> ~0.215 W @ 8Ω, 功放 THD < 0.2%)
 #endif
-#ifndef BURN_HOURS
-#define BURN_HOURS 24                // 老化总时长 (小时); 设为 0 表示不限时连续老化
+#ifndef QC_AMP_MAX
+#define QC_AMP_MAX 30000             // 高电平   (-0.8 dBFS -> ~1.97 Vrms -> ~0.49 W  @ 8Ω, 逼近 3.3V 削波边界)
 #endif
-#ifndef BURN_SERIAL_LOG_S
-#define BURN_SERIAL_LOG_S 60         // 老化期间串口心跳打印间隔 (秒)
+#ifndef STEP_PLAY_MS
+#define STEP_PLAY_MS 1000            // 自动 8 档每档稳态播放时长 (ms)
+#endif
+#ifndef STEP_GAP_MS
+#define STEP_GAP_MS 250              // 自动 8 档档间静音间隔 (ms), 含淡出与切换 DAC 音量
+#endif
+#ifndef RAMP_MS
+#define RAMP_MS 10                   // 启停平滑淡入/淡出时长 (ms), 杜绝软件换档咔嗒声
 #endif

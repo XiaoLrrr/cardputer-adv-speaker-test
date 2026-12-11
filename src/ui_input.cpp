@@ -1,7 +1,7 @@
 #include "ui_input.h"
-#include "storage.h"
 #include <Arduino.h>
 #include <M5Unified.h>
+#include <stdio.h>
 #include <string.h>
 
 // ============================================================================
@@ -96,12 +96,11 @@ int ui_btn_poll()
   return ev;
 }
 
-// 串口命令解析: 以 '@' 开头的一行解析扩展指令 (如 "@LABEL=ALT_A1\n"), 其余单字符即按键指令
 char ui_serial_poll()
 {
-  static bool   in_at   = false;
-  static char   at_buf[48];
-  static size_t at_len  = 0;
+  static bool   in_at = false;
+  static char   at_buf[32];
+  static size_t at_len = 0;
 
   while (Serial.available()) {
     const char ch = (char)Serial.read();
@@ -110,15 +109,8 @@ char ui_serial_poll()
         at_buf[at_len] = '\0';
         in_at  = false;
         at_len = 0;
-        if (strncmp(at_buf, "LABEL=", 6) == 0) {
-          storage_set_next_label(at_buf + 6);
-          Serial.printf("ACK,LABEL=%s\n", at_buf + 6);
-        } else if (strncmp(at_buf, "UNIT=", 5) == 0) {
-          storage_set_unit_tag(at_buf + 5);
-          Serial.printf("ACK,UNIT=%s\n", storage_unit_profile().tag);
-        } else if (strcmp(at_buf, "PING") == 0) {
-          Serial.printf("PONG,fw=%s,mac=%s,unit=%s\n",
-                        FW_VERSION, storage_mac_id(), storage_unit_profile().tag);
+        if (strcmp(at_buf, "PING") == 0) {
+          Serial.printf("PONG,fw=%s,vbat=%ld\n", FW_VERSION, (long)M5.Power.getBatteryVoltage());
         }
       } else if (at_len + 1 < sizeof(at_buf)) {
         at_buf[at_len++] = ch;
@@ -146,7 +138,17 @@ const char* ui_burn_mode_name(BurnSignalMode m)
   }
 }
 
-void ui_head(const char* title, const char* right_tag)
+const char* ui_burn_mode_desc(BurnSignalMode m)
+{
+  switch (m) {
+    case BURN_SIG_PINK:  return "300Hz-6kHz 6dB CF (~0.26W)";
+    case BURN_SIG_SWEEP: return "300Hz-4kHz sweep  (~0.45W)";
+    case BURN_SIG_1KHZ:  return "1kHz sine wave    (~0.45W)";
+    default:             return "300Hz-6kHz 6dB CF (~0.26W)";
+  }
+}
+
+static void draw_head(const char* title, const char* right_tag)
 {
   M5.Display.fillScreen(TFT_BLACK);
   M5.Display.setTextSize(2);
@@ -164,113 +166,151 @@ void ui_head(const char* title, const char* right_tag)
   M5.Display.drawFastHLine(0, 21, 240, TFT_DARKGREY);
 }
 
-void ui_hints(const char* l1, const char* l2)
+static void draw_hints(const char* l1, const char* l2)
 {
   M5.Display.fillRect(0, 116, 240, 19, TFT_BLACK);
   M5.Display.drawFastHLine(0, 115, 240, TFT_DARKGREY);
   M5.Display.setTextSize(1);
   M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  M5.Display.setCursor(2, 117); M5.Display.print(l1);
-  M5.Display.setCursor(2, 127); M5.Display.print(l2);
+  M5.Display.setCursor(4, 117); M5.Display.print(l1);
+  M5.Display.setCursor(4, 127); M5.Display.print(l2);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
 }
 
-void ui_home(bool audio_ok, bool sd_ok, bool ref_loaded, BurnSignalMode burn_mode)
+static void draw_power_line(int y)
 {
-  const UnitProfile& up = storage_unit_profile();
-  char tag[24];
-  snprintf(tag, sizeof(tag), "%s %s", up.tag, storage_mac_id());
-  ui_head("SPK QUAL", tag);
+  const int32_t mv  = M5.Power.getBatteryVoltage();
+  const int32_t pct = M5.Power.getBatteryLevel();
+  M5.Display.fillRect(4, y, 232, 10, TFT_BLACK);
   M5.Display.setTextSize(1);
-  M5.Display.setCursor(4, 25);
-  M5.Display.printf("AUD:%s SD:%s KBD:%s V:%dmV",
-                    audio_ok ? "OK" : "NG", sd_ok ? "OK" : "NO",
-                    s_kbd_ok ? "OK" : "NG", M5.Power.getBatteryVoltage());
+  M5.Display.setTextColor(mv < 3500 ? TFT_RED : TFT_GREEN, TFT_BLACK);
+  M5.Display.setCursor(4, y);
+  M5.Display.printf("BAT: %ld mV (%ld%%)   USB >= 1A", (long)mv, (long)pct);
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+}
 
-  M5.Display.setCursor(4, 38);
+void ui_home(bool audio_ok, BurnSignalMode burn_mode)
+{
+  draw_head("SPK BURN-IN", FW_VERSION);
+
+  M5.Display.setTextSize(1);
+  M5.Display.setCursor(4, 26);
+  M5.Display.printf("AUD:%s  KBD:%s  TARGET:",
+                    audio_ok ? "OK" : "NG", s_kbd_ok ? "OK" : "NG");
   M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
-  M5.Display.printf("UNIT:%s  MIC_CAL:", up.tag);
-  if (up.mic_cal_ok) {
-    M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
-    M5.Display.printf("%.1fdB", up.mic_cal_1k_dbfs);
+  if (BURN_HOURS > 0) M5.Display.printf(" %dh", (int)BURN_HOURS);
+  else                M5.Display.print(" INF");
+
+  M5.Display.setTextSize(2);
+  M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
+  M5.Display.setCursor(4, 42);
+  M5.Display.printf("MODE: %s", ui_burn_mode_name(burn_mode));
+
+  M5.Display.setTextSize(1);
+  M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  M5.Display.setCursor(4, 64);
+  M5.Display.print(ui_burn_mode_desc(burn_mode));
+
+  draw_power_line(80);
+
+  M5.Display.setCursor(4, 96);
+  if (!audio_ok) {
+    M5.Display.setTextColor(TFT_RED, TFT_BLACK);
+    M5.Display.print("ERROR: I2S / ES8311 INIT FAIL");
   } else {
     M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
-    M5.Display.print("NONE(C)");
+    M5.Display.print("Unplug 3.5mm headphone before start");
   }
-
-  M5.Display.setCursor(4, 51);
-  M5.Display.setTextColor(ref_loaded ? TFT_GREEN : TFT_LIGHTGREY, TFT_BLACK);
-  M5.Display.printf("REF:%s  BURN:%s",
-                    ref_loaded ? "OK" : "NO(G)",
-                    ui_burn_mode_name(burn_mode));
-
-  M5.Display.setCursor(4, 67);
-  M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
-  M5.Display.print("1) Unplug 3.5mm headphone!");
-  M5.Display.setCursor(4, 79);
-  M5.Display.print("2) U=OEM/GOERTEK/AAC  C=MicCal");
-
-  M5.Display.setCursor(4, 95);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-  M5.Display.print("G0: short=T(Test)  long2s=Burn");
 
-  ui_hints("T=Test G=REF U=Unit C=MicCal", "R=8vol B=Burn W=Sig M=Nz D=Chk");
+  draw_hints("B / G0(short) = Start burn-in", "W = Switch signal (PINK/SWEEP/1kHz)");
 }
 
-void ui_draw_fr_plot(int x, int y, int w, int h,
-                     const float* dut_f0, const float* ref_f0, bool dut_ok)
+void ui_home_refresh_power()
 {
-  M5.Display.fillRect(x, y, w, h, TFT_BLACK);
-  M5.Display.drawRect(x, y, w, h, TFT_DARKGREY);
+  draw_power_line(80);
+}
 
-  // 自动计算纵轴范围 (跨度至少 30 dB)
-  float vmax = -120.0f, vmin = 0.0f;
-  for (int i = 0; i < N_SWEEP; i++) {
-    if (dut_f0 && dut_f0[i] > -200.0f) {
-      if (dut_f0[i] > vmax) vmax = dut_f0[i];
-      if (dut_f0[i] < vmin) vmin = dut_f0[i];
-    }
-    if (ref_f0 && ref_f0[i] > -200.0f) {
-      if (ref_f0[i] > vmax) vmax = ref_f0[i];
-      if (ref_f0[i] < vmin) vmin = ref_f0[i];
-    }
-  }
-  if (vmax < -100.0f) return;
-  vmax = ceilf((vmax + 3.0f) / 5.0f) * 5.0f;
-  vmin = floorf((vmin - 3.0f) / 5.0f) * 5.0f;
-  if (vmax - vmin < 30.0f) vmin = vmax - 30.0f;
-
-  auto map_x = [&](int idx) -> int {
-    return x + 2 + (idx * (w - 5)) / (N_SWEEP - 1);
-  };
-  auto map_y = [&](float db) -> int {
-    float t = (db - vmin) / (vmax - vmin);
-    if (t < 0.0f) t = 0.0f;
-    if (t > 1.0f) t = 1.0f;
-    return y + h - 2 - (int)lrintf(t * (float)(h - 5));
-  };
-
-  // 中线网格
-  M5.Display.drawFastHLine(x + 1, y + h / 2, w - 2, 0x2104);
-
-  // 绿线 = 原厂基准 REF
-  if (ref_f0) {
-    for (int i = 1; i < N_SWEEP; i++) {
-      if (ref_f0[i - 1] > -200.0f && ref_f0[i] > -200.0f) {
-        M5.Display.drawLine(map_x(i - 1), map_y(ref_f0[i - 1]),
-                            map_x(i),     map_y(ref_f0[i]), TFT_GREEN);
-      }
-    }
+void ui_burn_screen(BurnSignalMode burn_mode, uint64_t elapsed_ms, uint64_t total_ms, bool redraw_frame)
+{
+  if (redraw_frame) {
+    draw_head("BURNING", ui_burn_mode_name(burn_mode));
+    draw_hints("S or G0(hold 2s) = Stop burn-in", "Keep USB power >= 1A connected");
   }
 
-  // 蓝青/红线 = 待测替代料 DUT
-  if (dut_f0) {
-    const uint16_t col = dut_ok ? TFT_CYAN : TFT_RED;
-    for (int i = 1; i < N_SWEEP; i++) {
-      if (dut_f0[i - 1] > -200.0f && dut_f0[i] > -200.0f) {
-        M5.Display.drawLine(map_x(i - 1), map_y(dut_f0[i - 1]),
-                            map_x(i),     map_y(dut_f0[i]), col);
-      }
-    }
+  const uint64_t s = elapsed_ms / 1000ULL;
+  const unsigned long hh = (unsigned long)(s / 3600ULL);
+  const unsigned long mm = (unsigned long)((s / 60ULL) % 60ULL);
+  const unsigned long ss = (unsigned long)(s % 60ULL);
+
+  M5.Display.fillRect(0, 24, 240, 88, TFT_BLACK);
+
+  M5.Display.setTextSize(2);
+  M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
+  M5.Display.setCursor(4, 28);
+  if (total_ms > 0) {
+    M5.Display.printf("%02lu:%02lu:%02lu/%02dh", hh, mm, ss, (int)BURN_HOURS);
+  } else {
+    M5.Display.printf("%02lu:%02lu:%02lu/INF", hh, mm, ss);
   }
+
+  // 进度条
+  M5.Display.drawRect(4, 54, 232, 12, TFT_DARKGREY);
+  int bar_w = 0;
+  int pct_done = 0;
+  if (total_ms > 0) {
+    bar_w = (int)((elapsed_ms * 228ULL) / total_ms);
+    if (bar_w > 228) bar_w = 228;
+    pct_done = (int)((elapsed_ms * 100ULL) / total_ms);
+    if (pct_done > 100) pct_done = 100;
+  } else {
+    // 无限模式: 流动指示条
+    bar_w = (int)(((s % 60ULL) + 1ULL) * 228ULL / 60ULL);
+  }
+  M5.Display.fillRect(6, 56, bar_w, 8, TFT_GREEN);
+
+  M5.Display.setTextSize(1);
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  M5.Display.setCursor(4, 72);
+  if (total_ms > 0) {
+    M5.Display.printf("Progress: %d%%   %s", pct_done, ui_burn_mode_name(burn_mode));
+  } else {
+    M5.Display.printf("Continuous   %s", ui_burn_mode_name(burn_mode));
+  }
+
+  M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  M5.Display.setCursor(4, 85);
+  M5.Display.print(ui_burn_mode_desc(burn_mode));
+
+  draw_power_line(98);
+}
+
+void ui_burn_done(BurnSignalMode burn_mode, uint64_t elapsed_ms, bool completed)
+{
+  const uint64_t s = elapsed_ms / 1000ULL;
+  const unsigned long hh = (unsigned long)(s / 3600ULL);
+  const unsigned long mm = (unsigned long)((s / 60ULL) % 60ULL);
+  const unsigned long ss = (unsigned long)(s % 60ULL);
+
+  draw_head(completed ? "BURN DONE" : "BURN STOP", ui_burn_mode_name(burn_mode));
+
+  M5.Display.setTextSize(3);
+  M5.Display.setTextColor(completed ? TFT_GREEN : TFT_YELLOW, TFT_BLACK);
+  M5.Display.setCursor(4, 28);
+  M5.Display.print(completed ? "COMPLETE" : "STOPPED");
+
+  M5.Display.setTextSize(2);
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setCursor(4, 60);
+  M5.Display.printf("%02lu:%02lu:%02lu", hh, mm, ss);
+
+  draw_power_line(86);
+
+  M5.Display.setTextSize(1);
+  M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  M5.Display.setCursor(4, 100);
+  M5.Display.print(ui_burn_mode_desc(burn_mode));
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+
+  draw_hints("B / G0(short) = Restart burn-in", "W = Mode   Any key = Home");
 }
